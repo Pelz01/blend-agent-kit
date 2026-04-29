@@ -2,7 +2,7 @@
 
 **A cross-VM agent framework for [Fluent](https://fluent.xyz) — the first blended execution L2.**
 
-Deploy agents where the **brain (logic/strategy)** runs in Rust/WASM and the **wallet (tokens/DeFi)** runs in Solidity/EVM — on the same chain, calling each other atomically.
+Deploy agents where the **brain (logic/strategy)** runs in Rust/WASM and the **wallet (tokens/DeFi)** runs in Solidity/EVM — on the same chain, calling each other atomically. The included **runner script** wakes your agent, fetches data, and triggers decisions on-chain.
 
 ## Why Blend Agent Kit?
 
@@ -13,33 +13,69 @@ On a normal chain, your agent has to pick one VM:
 | **EVM** (Solidity) | DeFi, tokens, liquidity | Complex logic, heavy computation |
 | **WASM** (Rust) | Speed, complex logic, flexibility | DeFi composability, existing tooling |
 
-Fluent lets you have **both**. Blend Agent Kit makes it trivial:
+Fluent lets you have **both**. This kit gives you a three-layer agent:
 
 ```
-┌─────────────────┐          ┌─────────────────┐
-│   Rust Brain    │ ◄──────► │  EVM Wallet     │
-│                 │  atomic  │                 │
-│ • Decision      │   call   │ • Hold tokens   │
-│ • Calculations  │          │ • Swap on DEXes │
-│ • Memory/State  │          │ • Lend/Borrow   │
-│ • Strategy      │          │ • Withdraw      │
-└─────────────────┘          └─────────────────┘
-       │                             │
-       └───────── Same Chain ────────┘
+┌──────────────────────────────────────┐
+│        Layer 1: Runner               │
+│  Off-chain keeper (Node.js)          │
+│                                      │
+│  Fetch data → Call brain → Trigger   │
+└──────────────┬───────────────────────┘
+               │ calls
+┌──────────────▼───────────────────────┐
+│        Layer 2: Rust Brain           │
+│  On-chain (Fluent WASM)             │
+│                                      │
+│  evaluate() — should I act?         │
+│  calculate() — what should I do?    │
+│  Storage-backed memory               │
+└──────────────┬───────────────────────┘
+               │ atomic call
+┌──────────────▼───────────────────────┐
+│        Layer 3: EVM Wallet           │
+│  On-chain (Fluent EVM)              │
+│                                      │
+│  Holds tokens, executes actions,     │
+│  orchestrates cross-VM decisions     │
+└──────────────────────────────────────┘
 ```
 
-Both contracts share the same state. The Rust brain can read Solidity storage. Solidity can call Rust functions directly. No bridges. No oracles. Just one chain.
+## How the Agent Actually Works
+
+```
+Runner (every N mins)
+  │
+  ├── 1. Fetch data (Chainlink price, CoinGecko, or manual)
+  │
+  ├── 2. Call brain.evaluate(value)
+  │       └── Rust checks: value >= threshold?
+  │           ├── NO → sleep, try again later
+  │           └── YES →
+  │
+  ├── 3. Call brain.calculate(inputA, inputB)
+  │       └── Rust returns: what action + how much
+  │
+  └── 4. Call wallet.evaluateAndAct(value, inputA, inputB)
+          └── EVM wallet executes on-chain (atomic with brain)
+```
+
+You deploy once. The runner keeps it alive.
 
 ## Project Structure
 
 ```
 blend-agent-kit/
 ├── src/
-│   ├── BlendAgent.sol              # EVM wallet contract (you interact with this)
-│   └── agent-brain/                # Rust/WASM brain contract
+│   ├── BlendAgent.sol              # Layer 3: EVM wallet contract
+│   └── agent-brain/                # Layer 2: Rust/WASM brain contract
 │       ├── Cargo.toml
 │       └── src/
-│           └── lib.rs              # Agent logic & strategy
+│           └── lib.rs              # Agent decision logic
+├── runner/                         # Layer 1: Off-chain keeper
+│   ├── run.js                      # The agent runner script
+│   ├── package.json
+│   └── .env.example                # Runner configuration
 ├── test/
 │   └── BlendAgentTest.t.sol        # Forge tests
 ├── script/
@@ -48,38 +84,13 @@ blend-agent-kit/
 └── .example.env                    # Env vars template
 ```
 
-## What's in the Box
-
-### Rust Brain (`src/agent-brain/src/lib.rs`)
-
-The agent's decision engine. Written in Rust, compiled to WASM, deployed on Fluent.
-
-**Built-in capabilities:**
-- **Storage-backed memory** — Solidity-compatible storage slots. Readable/writable from both Rust and EVM.
-- **Strategy evaluation** — `evaluate(value)` returns whether an action is recommended based on thresholds
-- **Action calculation** — `calculate(inputA, inputB)` returns what action to take and how much
-- **Pause/Resume** — owner can pause the agent at the contract level
-- **Action tracking** — records total actions and timestamps
-- **Dynamic memory** — key-value store for agent state (slot-offset based)
-
-### EVM Wallet (`src/BlendAgent.sol`)
-
-The agent's wallet. Written in Solidity, deployed on Fluent.
-
-**Built-in capabilities:**
-- **Orchestration** — `evaluateAndAct(value, inputA, inputB)` queries the Rust brain, gets a decision, and executes
-- **Native ETH/FLT** — receive and withdraw
-- **ERC-20 tokens** — withdraw any token
-- **Ownership** — transfer control
-- **Agent info** — query full agent state in one call
-- **Pause/Resume** — via brain control
-
 ## Quick Start
 
 ### Prerequisites
 
+- [Node.js](https://nodejs.org/) v18+ (for the runner)
 - [Docker](https://docs.docker.com/get-docker/) (for WASM builds)
-- [gblend](https://docs.fluentlabs.xyz/gblend/installation) (Fluent's Foundry fork)
+- [gblend](https://docs.fluentlabs.xyz/gblend/installation) (for contract deployment)
 
 ```bash
 # Install gblend
@@ -88,29 +99,17 @@ source ~/.bashrc  # or ~/.zshrc
 gblendup
 ```
 
-### 1. Build
+### 1. Deploy the Contracts
 
 ```bash
+# Build contracts
 gblend build
-```
 
-This compiles both the Rust WASM contract (inside a Docker container) and the Solidity contract. The first build takes a few minutes.
-
-### 2. Test
-
-```bash
-gblend test
-```
-
-### 3. Deploy to Fluent Mainnet
-
-```bash
 # Set up environment
 cp .example.env .env
-# Edit .env with your private key and preferences
-source .env
+# Edit .env with your private key
 
-# Step 1: Deploy the Rust brain
+# Deploy the Rust brain
 gblend create AgentBrain.wasm \
     --rpc-url https://rpc.fluent.xyz \
     --private-key $PRIVATE_KEY \
@@ -120,9 +119,7 @@ gblend create AgentBrain.wasm \
     --verifier blockscout \
     --verifier-url https://fluentscan.xyz/api/
 
-# Save the deployed brain address from the output
-
-# Step 2: Deploy the EVM wallet with the brain address
+# Save the brain address, then deploy the wallet
 gblend create src/BlendAgent.sol:BlendAgent \
     --constructor-args <BRAIN_ADDRESS> <OWNER> "<AGENT_NAME>" <STRATEGY_PARAM_A> <STRATEGY_PARAM_B> \
     --rpc-url https://rpc.fluent.xyz \
@@ -133,90 +130,76 @@ gblend create src/BlendAgent.sol:BlendAgent \
     --verifier-url https://fluentscan.xyz/api/
 ```
 
-Or use the deploy script:
+### 2. Run the Agent
 
 ```bash
-BRAIN_ADDRESS=<deployed-brain-address> \
-AGENT_OWNER=<your-address> \
-AGENT_NAME="My Agent" \
-STRATEGY_PARAM_A=100000000000000000000 \
-STRATEGY_PARAM_B=10000000000000000000 \
-gblend script script/DeployBlendAgent.s.sol:DeployBlendAgent \
-    --rpc-url https://rpc.fluent.xyz \
-    --private-key $PRIVATE_KEY \
-    --broadcast
+# Set up the runner
+cd runner
+cp .env.example .env
+# Edit .env with your deployed contract addresses and private key
+npm install
+
+# Run the agent non-stop
+npm start
+
+# Or run once (for testing or cron)
+npm run one-shot
 ```
 
-### 4. Interact
-
-```bash
-# Check agent status
-cast call <AGENT_ADDRESS> "status()(uint256)" --rpc-url https://rpc.fluent.xyz
-
-# Get agent info
-cast call <AGENT_ADDRESS> "getAgentInfo()(address,address,string,uint256,uint256,uint256,uint256)" --rpc-url https://rpc.fluent.xyz
-
-# Send native tokens to the agent
-cast send <AGENT_ADDRESS> --value 1ether --private-key $PRIVATE_KEY --rpc-url https://rpc.fluent.xyz
-
-# Trigger evaluation and action
-cast send <AGENT_ADDRESS> "evaluateAndAct(uint256,uint256,uint256)" 150000000000000000000 50000000000000000000 25000000000000000000 \
-    --private-key $PRIVATE_KEY --rpc-url https://rpc.fluent.xyz
-```
+The runner will:
+1. Fetch data from your configured source (Chainlink, CoinGecko, or manual)
+2. Call the Rust brain to evaluate conditions
+3. If action is needed, call the wallet to execute
+4. Log everything, sleep, repeat
 
 ## Customizing Your Agent
 
-### Change the Strategy Logic
+### Change the Decision Logic
 
 Edit `src/agent-brain/src/lib.rs`:
 
-- **`evaluate(value)`** — Change the threshold logic (currently: `value >= StrategyParamA`)
-- **`calculate(inputA, inputB)`** — Change the action calculation (currently: if `inputA > StrategyParamB`, recommend action)
-- **`record_action()`** — Add side effects, emit events, or track additional metrics
+- **`evaluate(value)`** — Change when the agent decides to act (currently: `value >= threshold`)
+- **`calculate(inputA, inputB)`** — Change what action to take and how much (currently: if `inputA > paramB`, recommend action)
+- **`record_action()`** — Add side effects, track extra state
 
-### Add Token Operations
+### Change the Data Source
 
-Extend `src/BlendAgent.sol` with:
+Edit `runner/.env`:
 
-- Swap functions (Uniswap V2/V3 via router)
-- LP deposit/withdraw
-- Lending protocol integration
-- Custom DeFi strategies
+```env
+# Fetch from Chainlink price feed
+DATA_SOURCE=chainlink
+PRICE_FEED_ADDRESS=0x...
 
-### Add New Storage
+# Fetch from CoinGecko API
+DATA_SOURCE=coingecko
 
-In the Rust brain, use the `solidity_storage!` macro:
+# Use a fixed value
+DATA_SOURCE=custom
+MANUAL_PRICE=2000
+```
 
-```rust
-solidity_storage! {
-    U256 MyNewParam;  // Slot 6
-    Address TargetContract;  // Slot 7
+### Add Your Own Data Fetching
+
+Edit `runner/run.js` — add a new data source function:
+
+```javascript
+async function fetchMyCustomData() {
+  const response = await fetch("https://my-api.com/tvl");
+  const data = await response.json();
+  return ethers.parseEther(data.tvl.toString());
 }
 ```
 
-These slots are directly readable by your Solidity contract too.
+## What You Can Build
 
-## Architecture
+This kit is a template. You customize the brain logic and the data source:
 
-### How Cross-VM Calls Work
-
-1. **User calls** `BlendAgent.evaluateAndAct()`
-2. **EVM contract calls** `AgentBrain.evaluate()` — jumps to WASM execution
-3. **Rust brain** reads its storage, evaluates the condition, returns result
-4. **EVM contract** reads the result, calls `AgentBrain.calculate()` for action details
-5. **EVM contract** executes the action on-chain (swap, transfer, etc.)
-6. **EVM contract** calls `AgentBrain.recordAction()` to update state
-
-All in one atomic transaction. No MEV risk, no oracle delay.
-
-### Storage Sharing
-
-Both contracts read/write the **same storage slots**. The `solidity_storage!` macro in Rust uses Solidity's slot layout, so:
-
-- Slot 0 = Owner (shared)
-- Slot 1 = Status (shared)
-- Slots 2-5 = strategy params and counters (shared)
-- Slots 1000+ = dynamic memory (shared)
+- **Yield optimizer** — brain checks APY, wallet compounds LP tokens
+- **DCA bot** — brain tracks time/price, wallet executes swaps
+- **Rebalancer** — brain calculates allocations, wallet moves liquidity
+- **Liquidation protector** — brain checks health factor, wallet adds collateral
+- **TWAP order bot** — brain splits orders, wallet executes chunks
 
 ## Network Info
 
@@ -224,17 +207,6 @@ Both contracts read/write the **same storage slots**. The `solidity_storage!` ma
 |---|---|---|---|
 | **Fluent Mainnet** | 25363 | `https://rpc.fluent.xyz` | [fluentscan.xyz](https://fluentscan.xyz) |
 | Fluent Testnet | 20994 | `https://rpc.testnet.fluent.xyz` | [testnet.fluentscan.xyz](https://testnet.fluentscan.xyz) |
-
-## Want to Build Something Specific?
-
-This kit is a starting point. Common extensions:
-
-- **Yield aggregator** — Rust brain monitors APY across pools, EVM wallet compounds
-- **DCA bot** — Rust brain tracks price thresholds, EVM wallet executes swaps
-- **Rebalancer** — Rust brain calculates optimal LP allocations, EVM wallet rebalances
-- **Liquidation watcher** — Rust brain checks health factors, EVM wallet liquidates
-
-Fork it, customize the brain logic, and deploy.
 
 ## License
 

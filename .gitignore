@@ -12,5 +12,6 @@ out/
 # Docs
 docs/
 
-# Dotenv file
+# Dotenv files
 .env
+runner/.env
